@@ -2,45 +2,28 @@
 declare(strict_types=1);
 session_start();
 
-if (!isset($_SESSION['role'])) {
-    header('Location: login.php');
-    exit;
+// Ensure DIR is defined for includes
+if (!defined('DIR')) {
+    define('DIR', __DIR__);
 }
 
-require_once __DIR__ . '/db.php';
+require_once DIR . '/db.php';
 
 $mysqli = get_db_connection();
 $errors = [];
 $successMessage = '';
 
-function sanitize(string $value): string {
-    return htmlspecialchars(trim($value), ENT_QUOTES, 'UTF-8');
+if (!($mysqli instanceof mysqli)) {
+    $errors[] = 'Database connection error. Please contact the administrator.';
+} else {
+    $mysqli->set_charset('utf8mb4');
 }
 
-function generateApplicantId(mysqli $mysqli): string {
-    $prefix = 'APP';
-    $year = date('Y');
-    
-    // Get the latest applicant ID for this year
-    $stmt = $mysqli->prepare('SELECT applicant_id FROM applicants WHERE applicant_id LIKE ? ORDER BY id DESC LIMIT 1');
-    $pattern = $prefix . $year . '%';
-    $stmt->bind_param('s', $pattern);
-    $stmt->execute();
-    $result = $stmt->get_result();
-    
-    if ($result->num_rows > 0) {
-        $lastId = $result->fetch_assoc()['applicant_id'];
-        $lastNumber = (int)substr($lastId, -4);
-        $newNumber = str_pad($lastNumber + 1, 4, '0', STR_PAD_LEFT);
-    } else {
-        $newNumber = '0001';
-    }
-    
-    return $prefix . $year . $newNumber;
+function sanitize(string $value): string {
+    return trim($value);
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    // Sanitize inputs
     $first_name = sanitize($_POST['first_name'] ?? '');
     $last_name = sanitize($_POST['last_name'] ?? '');
     $date_of_birth = sanitize($_POST['date_of_birth'] ?? '');
@@ -50,244 +33,188 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $criminal_record = sanitize($_POST['criminal_record'] ?? 'No');
     $english_level = sanitize($_POST['english_level'] ?? 'Average');
 
-    // Enhanced validation
-    if (empty($first_name) || !preg_match('/^[A-Za-z\s\-\']{2,50}$/', $first_name)) {
-        $errors[] = 'Please provide a valid first name (2-50 characters, letters only).';
+    // التحقق من الصحة
+    if ($first_name === '' || !preg_match('/^[A-Za-z\s\-\']{2,}$/', $first_name)) {
+        $errors[] = 'Please provide a valid first name (letters and spaces only).';
     }
-    
-    if (empty($last_name) || !preg_match('/^[A-Za-z\s\-\']{2,50}$/', $last_name)) {
-        $errors[] = 'Please provide a valid last name (2-50 characters, letters only).';
+    if ($last_name === '' || !preg_match('/^[A-Za-z\s\-\']{2,}$/', $last_name)) {
+        $errors[] = 'Please provide a valid last name (letters and spaces only).';
     }
-    
-    if (empty($date_of_birth) || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $date_of_birth)) {
-        $errors[] = 'Please provide a valid date of birth in YYYY-MM-DD format.';
-    } else {
-        $dob = DateTime::createFromFormat('Y-m-d', $date_of_birth);
-        $today = new DateTime();
-        $age = $today->diff($dob)->y;
-        
-        if ($age < 18 || $age > 100) {
-            $errors[] = 'Applicant must be between 18 and 100 years old.';
-        }
+    if ($date_of_birth === '' || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $date_of_birth)) {
+        $errors[] = 'Please provide a valid date of birth (YYYY-MM-DD).';
     }
-    
-    if (empty($personal_address) || strlen($personal_address) < 10) {
-        $errors[] = 'Please provide a valid personal address (minimum 10 characters).';
+    if ($personal_address === '' || strlen($personal_address) < 5) {
+        $errors[] = 'Please provide a valid personal address (minimum 5 characters).';
     }
-    
-    $allowedEducation = ['High School', 'Bachelor', 'Master', 'PhD'];
+    $allowedEducation = ['High School','Bachelor','Master','PhD'];
     if (!in_array($education_level, $allowedEducation, true)) {
-        $errors[] = 'Please select a valid education level.';
+        $errors[] = 'Please choose a valid education level.';
     }
-    
-    if (!is_numeric($experience_years_raw) || $experience_years_raw === '') {
+    if ($experience_years_raw === '' || !is_numeric($experience_years_raw)) {
         $errors[] = 'Please provide years of experience as a number.';
-    } else {
-        $experience_years = (int)$experience_years_raw;
-        if ($experience_years < 0 || $experience_years > 60) {
-            $errors[] = 'Experience years must be between 0 and 60.';
-        }
     }
-    
-    $allowedCriminal = ['Yes', 'No'];
+    $experience_years = (int)$experience_years_raw;
+    if ($experience_years < 0 || $experience_years > 60) {
+        $errors[] = 'Experience years must be between 0 and 60.';
+    }
+    $allowedCriminal = ['Yes','No'];
     if (!in_array($criminal_record, $allowedCriminal, true)) {
         $errors[] = 'Please select a valid criminal record option.';
     }
-    
-    $allowedEnglish = ['Poor', 'Average', 'Good', 'Excellent'];
+    $allowedEnglish = ['Poor','Average','Good','Excellent'];
     if (!in_array($english_level, $allowedEnglish, true)) {
-        $errors[] = 'Please select a valid English proficiency level.';
+        $errors[] = 'Please select a valid English level.';
     }
 
     if (empty($errors)) {
-        try {
-            $applicant_id = generateApplicantId($mysqli);
-            $experience_years = (int)$experience_years_raw;
-            
-            $stmt = $mysqli->prepare('INSERT INTO applicants (applicant_id, first_name, last_name, date_of_birth, personal_address, education_level, experience_years, criminal_record, english_level) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
-            
+        // توليد رقم متقدم جديد (defensive: check prepare and result)
+        $maxId = 1000;
+        if ($mysqli instanceof mysqli) {
+            $stmt = $mysqli->prepare('SELECT MAX(applicant_id) as max_id FROM applicants');
             if ($stmt) {
-                $stmt->bind_param('ssssssiss', $applicant_id, $first_name, $last_name, $date_of_birth, $personal_address, $education_level, $experience_years, $criminal_record, $english_level);
-                
-                if ($stmt->execute()) {
-                    $successMessage = "Candidate added successfully! Applicant ID: {$applicant_id}";
-                    // Clear form
-                    $_POST = [];
-                } else {
-                    $errors[] = 'Failed to add candidate: ' . $stmt->error;
+                $stmt->execute();
+                $result = $stmt->get_result();
+                if ($result) {
+                    $rowMax = $result->fetch_assoc();
+                    if (!empty($rowMax['max_id'])) {
+                        $maxId = (int)$rowMax['max_id'];
+                    }
                 }
                 $stmt->close();
-            } else {
-                $errors[] = 'Database error: Could not prepare statement.';
             }
-        } catch (Exception $e) {
-            $errors[] = 'An error occurred while adding the candidate. Please try again.';
+        }
+
+        $newApplicantId = $maxId + 1;
+
+        $stmt = ($mysqli instanceof mysqli) ? $mysqli->prepare('
+            INSERT INTO applicants 
+            (applicant_id, first_name, last_name, date_of_birth, personal_address, 
+             education_level, experience_years, criminal_record, english_level) 
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ') : false;
+
+        if ($stmt) {
+            // ensure experience_years is int
+            $experience_years = (int)$experience_years;
+            $stmt->bind_param('isssssiss', $newApplicantId, $first_name, $last_name, 
+                             $date_of_birth, $personal_address, $education_level, 
+                             $experience_years, $criminal_record, $english_level);
+            if ($stmt->execute()) {
+                $successMessage = '✅ Application submitted successfully! Your applicant ID is: ' . $newApplicantId;
+                // مسح الحقول بعد الإرسال الناجح
+                $_POST = [];
+            } else {
+                $errors[] = 'Failed to submit application: ' . $stmt->error;
+            }
+            $stmt->close();
+        } else {
+            $errors[] = 'Database error: ' . ($mysqli instanceof mysqli ? $mysqli->error : 'no DB connection');
         }
     }
 }
 
-$mysqli->close();
+// Close connection only if valid mysqli instance
+if ($mysqli instanceof mysqli) {
+    $mysqli->close();
+}
 ?>
 
-<?php include __DIR__ . '/includes/header.php'; ?>
+<?php include DIR . '/includes/header.php'; ?>
 
-<div class="main-container">
-    <div class="card">
-        <div class="card-header">
-            <h1 class="card-title"><i class="fas fa-user-plus"></i> Add New Candidate</h1>
-            <p class="card-subtitle">Fill in the candidate's information below</p>
+<section class="card">
+    <h2>📝 Job Application</h2>
+    <p class="muted">Complete the form below to submit your application.</p>
+<?php if ($successMessage): ?>
+        <div class="alert success"><?php echo htmlspecialchars($successMessage); ?></div>
+    <?php endif; ?>
+    
+    <?php if ($errors): ?>
+        <div class="alert error">
+            <ul>
+                <?php foreach ($errors as $err): ?>
+                    <li><?php echo htmlspecialchars($err); ?></li>
+                <?php endforeach; ?>
+            </ul>
         </div>
+    <?php endif; ?>
 
-        <?php if ($successMessage): ?>
-            <div class="alert alert-success">
-                <i class="fas fa-check-circle"></i> <?php echo htmlspecialchars($successMessage); ?>
-            </div>
-        <?php endif; ?>
-        
-        <?php if (!empty($errors)): ?>
-            <div class="alert alert-error">
-                <i class="fas fa-exclamation-triangle"></i>
-                <strong>Please fix the following errors:</strong>
-                <ul style="margin-top: 0.5rem; margin-left: 1.5rem;">
-                    <?php foreach ($errors as $error): ?>
-                        <li><?php echo htmlspecialchars($error); ?></li>
-                    <?php endforeach; ?>
-                </ul>
-            </div>
-        <?php endif; ?>
-
-        <form method="post" action="" class="grid grid-2">
-            <div class="form-group">
-                <label for="first_name" class="form-label">
-                    <i class="fas fa-user"></i> First Name
-                </label>
+    <form method="post" action="">
+        <div class="grid">
+            <div class="col-6 form-row">
+                <label for="first_name">👤 First Name</label>
                 <input type="text" id="first_name" name="first_name" 
-                       class="form-control" 
                        value="<?php echo htmlspecialchars($_POST['first_name'] ?? ''); ?>" 
-                       required 
-                       maxlength="50"
-                       oninput="validateField(this, /^[A-Za-z\s\-\']{2,50}$/, 'Please enter a valid first name (2-50 characters)')">
+                       required placeholder="Enter your first name" />
             </div>
-
-            <div class="form-group">
-                <label for="last_name" class="form-label">
-                    <i class="fas fa-user"></i> Last Name
-                </label>
+            <div class="col-6 form-row">
+                <label for="last_name">👤 Last Name</label>
                 <input type="text" id="last_name" name="last_name" 
-                       class="form-control" 
                        value="<?php echo htmlspecialchars($_POST['last_name'] ?? ''); ?>" 
-                       required 
-                       maxlength="50"
-                       oninput="validateField(this, /^[A-Za-z\s\-\']{2,50}$/, 'Please enter a valid last name (2-50 characters)')">
+                       required placeholder="Enter your last name" />
             </div>
-
-            <div class="form-group">
-                <label for="date_of_birth" class="form-label">
-                    <i class="fas fa-calendar"></i> Date of Birth
-                </label>
-                <input type="text" id="date_of_birth" name="date_of_birth" 
-                       class="form-control" 
-                       placeholder="YYYY-MM-DD"
+            <div class="col-6 form-row">
+                <label for="date_of_birth">🎂 Date of Birth</label>
+                <input type="date" id="date_of_birth" name="date_of_birth" 
                        value="<?php echo htmlspecialchars($_POST['date_of_birth'] ?? ''); ?>" 
-                       required
-                       pattern="\d{4}-\d{2}-\d{2}">
+                       required />
             </div>
-
-            <div class="form-group">
-                <label for="personal_address" class="form-label">
-                    <i class="fas fa-home"></i> Personal Address
-                </label>
+            <div class="col-6 form-row">
+                <label for="personal_address">🏠 Personal Address</label>
                 <input type="text" id="personal_address" name="personal_address" 
-                       class="form-control" 
                        value="<?php echo htmlspecialchars($_POST['personal_address'] ?? ''); ?>" 
-                       required 
-                       minlength="10"
-                       maxlength="255">
+                       required placeholder="Enter your complete address" />
             </div>
-
-            <div class="form-group">
-                <label for="education_level" class="form-label">
-                    <i class="fas fa-graduation-cap"></i> Education Level
-                </label>
-                <select id="education_level" name="education_level" class="form-control form-select" required>
-                    <option value="">Select Education Level</option>
-                    <?php
-                    $eduOptions = ['High School' => 'High School', 'Bachelor' => 'Bachelor\'s Degree', 'Master' => 'Master\'s Degree', 'PhD' => 'PhD'];
-                    $selEdu = $_POST['education_level'] ?? '';
-                    foreach ($eduOptions as $value => $label):
-                    ?>
-                        <option value="<?php echo htmlspecialchars($value); ?>" 
-                            <?php echo ($selEdu === $value) ? 'selected' : ''; ?>>
-                            <?php echo htmlspecialchars($label); ?>
-                        </option>
-                    <?php endforeach; ?>
+            <div class="col-6 form-row">
+                <label for="education_level">🎓 Education Level</label>
+                <select id="education_level" name="education_level" required>
+                    <option value="">Select education level</option>
+                    <option value="High School" <?php echo (($_POST['education_level'] ?? '') === 'High School') ? 'selected' : ''; ?>>High School</option>
+                    <option value="Bachelor" <?php echo (($_POST['education_level'] ?? '') === 'Bachelor') ? 'selected' : ''; ?>>Bachelor's Degree</option>
+                    <option value="Master" <?php echo (($_POST['education_level'] ?? '') === 'Master') ? 'selected' : ''; ?>>Master's Degree</option>
+                    <option value="PhD" <?php echo (($_POST['education_level'] ?? '') === 'PhD') ? 'selected' : ''; ?>>PhD</option>
                 </select>
             </div>
-
-            <div class="form-group">
-                <label for="experience_years" class="form-label">
-                    <i class="fas fa-briefcase"></i> Years of Experience
-                </label>
+            <div class="col-6 form-row">
+                <label for="experience_years">💼 Years of Experience</label>
                 <input type="number" id="experience_years" name="experience_years" 
-                       class="form-control" 
+                       min="0" max="60" 
                        value="<?php echo htmlspecialchars($_POST['experience_years'] ?? ''); ?>" 
-                       required 
-                       min="0" 
-                       max="60"
-                       step="1">
+                       required placeholder="0-60 years" />
             </div>
-
-            <div class="form-group">
-                <label class="form-label">
-                    <i class="fas fa-gavel"></i> Criminal Record
-                </label>
-                <div class="radio-group">
-                    <label class="radio-label">
+            <div class="col-6 form-row">
+                <label for="criminal_record">⚖️ Criminal Record</label>
+                <div class="inline-group">
+                    <label>
                         <input type="radio" name="criminal_record" value="No" 
-                            <?php echo (($_POST['criminal_record'] ?? 'No') === 'No') ? 'checked' : ''; ?>>
-                        <span>No Criminal Record</span>
+                               <?php echo (($_POST['criminal_record'] ?? 'No') === 'No') ? 'checked' : ''; ?> /> 
+                        No Criminal Record
                     </label>
-                    <label class="radio-label">
-                        <input type="radio" name="criminal_record" value="Yes" 
-                            <?php echo (($_POST['criminal_record'] ?? 'No') === 'Yes') ? 'checked' : ''; ?>>
-                        <span>Has Criminal Record</span>
+                    <label>
+                        <input type="radio" name="criminal_record" value="Yes"
+<?php echo (($_POST['criminal_record'] ?? 'No') === 'Yes') ? 'checked' : ''; ?> /> 
+                        Has Criminal Record
                     </label>
                 </div>
             </div>
-
-            <div class="form-group">
-                <label for="english_level" class="form-label">
-                    <i class="fas fa-language"></i> English Proficiency
-                </label>
-                <select id="english_level" name="english_level" class="form-control form-select" required>
-                    <?php
-                    $engOptions = ['Poor' => 'Poor', 'Average' => 'Average', 'Good' => 'Good', 'Excellent' => 'Excellent'];
-                    $selEng = $_POST['english_level'] ?? 'Average';
-                    foreach ($engOptions as $value => $label):
-                    ?>
-                        <option value="<?php echo htmlspecialchars($value); ?>" 
-                            <?php echo ($selEng === $value) ? 'selected' : ''; ?>>
-                            <?php echo htmlspecialchars($label); ?>
-                        </option>
-                    <?php endforeach; ?>
+            <div class="col-6 form-row">
+                <label for="english_level">🌐 English Proficiency</label>
+                <select id="english_level" name="english_level" required>
+                    <option value="">Select English level</option>
+                    <option value="Poor" <?php echo (($_POST['english_level'] ?? '') === 'Poor') ? 'selected' : ''; ?>>Poor</option>
+                    <option value="Average" <?php echo (($_POST['english_level'] ?? 'Average') === 'Average') ? 'selected' : ''; ?>>Average</option>
+                    <option value="Good" <?php echo (($_POST['english_level'] ?? '') === 'Good') ? 'selected' : ''; ?>>Good</option>
+                    <option value="Excellent" <?php echo (($_POST['english_level'] ?? '') === 'Excellent') ? 'selected' : ''; ?>>Excellent</option>
                 </select>
             </div>
+            <div class="col-12 form-row">
+        <button type="submit" class="btn">✅ Submit Application</button>
 
-            <div class="form-group" style="grid-column: 1 / -1;">
-                <div class="btn-group">
-                    <button type="submit" class="btn btn-primary">
-                        <i class="fas fa-save"></i> Add Candidate
-                    </button>
-                    <a href="view_applicants.php" class="btn btn-secondary">
-                        <i class="fas fa-arrow-left"></i> Back to List
-                    </a>
-                    <button type="reset" class="btn" style="background: var(--gray-300);">
-                        <i class="fas fa-undo"></i> Reset Form
-                    </button>
-                </div>
-            </div>
-        </form>
+        <?php if (isset($_SESSION['role']) && $_SESSION['role'] === 'admin'): ?>
+            <a href="view_applicants.php" class="btn btn-secondary">← Back to List</a>
+        <?php endif; ?>
     </div>
-</div>
+        </div>
+    </form>
+</section>
 
-<?php include __DIR__ . '/includes/footer.php'; ?>
+<?php include DIR . '/includes/footer.php'; ?>

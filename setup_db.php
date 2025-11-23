@@ -1,74 +1,134 @@
 <?php
 declare(strict_types=1);
 
-// Create database and tables
-$mysqli = new mysqli('localhost', 'root', '');
-
-if ($mysqli->connect_error) {
-    die('Connection failed: ' . $mysqli->connect_error);
+// Ensure DIR is defined for require paths
+if (!defined('DIR')) {
+    define('DIR', __DIR__);
 }
 
-// Create database
-$mysqli->query("CREATE DATABASE IF NOT EXISTS recruitment_db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
-$mysqli->select_db('recruitment_db');
+// Create initial connection to create database if needed
+$initMysqli = new mysqli('localhost', 'root', '');
+if ($initMysqli->connect_error) {
+    die('Connection failed: ' . $initMysqli->connect_error);
+}
+
+$initMysqli->query("CREATE DATABASE IF NOT EXISTS aid_system_tp2");
+$initMysqli->select_db('aid_system_tp2');
+
+// Load db helper and try to get configured connection
+require_once DIR . '/db.php';
+$mysqli = null;
+if (function_exists('get_db_connection')) {
+    $mysqli = get_db_connection();
+}
+
+// Fallback to the initial connection if get_db_connection() failed
+if (!($mysqli instanceof mysqli)) {
+    $mysqli = $initMysqli;
+} else {
+    // we will not need the initial connection anymore
+    if ($initMysqli instanceof mysqli) {
+        $initMysqli->close();
+    }
+}
+
+// Ensure charset
+$mysqli->set_charset('utf8mb4');
 
 // Create applicants table
 $mysqli->query("
-CREATE TABLE IF NOT EXISTS applicants (
-    id INT NOT NULL AUTO_INCREMENT,
-    applicant_id VARCHAR(64) NOT NULL UNIQUE,
-    first_name VARCHAR(100) NOT NULL,
-    last_name VARCHAR(100) NOT NULL,
-    date_of_birth DATE NOT NULL,
-    personal_address VARCHAR(255) NOT NULL,
-    education_level ENUM('High School','Bachelor','Master','PhD') NOT NULL,
-    experience_years INT NOT NULL DEFAULT 0,
-    criminal_record ENUM('Yes','No') NOT NULL DEFAULT 'No',
-    english_level ENUM('Poor','Average','Good','Excellent') NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-    PRIMARY KEY (id),
-    INDEX idx_applicant_id (applicant_id),
-    INDEX idx_experience (experience_years),
-    INDEX idx_education (education_level)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    CREATE TABLE IF NOT EXISTS applicants (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        applicant_id INT UNIQUE NOT NULL,
+        first_name VARCHAR(50) NOT NULL,
+        last_name VARCHAR(50) NOT NULL,
+        date_of_birth DATE NOT NULL,
+        personal_address TEXT NOT NULL,
+        education_level ENUM('High School','Bachelor','Master','PhD') NOT NULL,
+        experience_years INT NOT NULL,
+        criminal_record ENUM('Yes','No') NOT NULL,
+        english_level ENUM('Poor','Average','Good','Excellent') NOT NULL,
+        is_featured BOOLEAN DEFAULT FALSE,
+        featured_reason VARCHAR(255),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
 ");
 
-// Create users table
+// Create scoring_weights table
 $mysqli->query("
-CREATE TABLE IF NOT EXISTS users (
-    id INT NOT NULL AUTO_INCREMENT,
-    username VARCHAR(50) NOT NULL UNIQUE,
-    password VARCHAR(255) NOT NULL,
-    role ENUM('admin','applicant') NOT NULL DEFAULT 'applicant',
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    CREATE TABLE IF NOT EXISTS scoring_weights (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        experience_weight DECIMAL(3,2) DEFAULT 0.30,
+        education_weight DECIMAL(3,2) DEFAULT 0.25,
+        english_weight DECIMAL(3,2) DEFAULT 0.20,
+        criminal_weight DECIMAL(3,2) DEFAULT 0.15,
+        age_weight DECIMAL(3,2) DEFAULT 0.10,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    )
 ");
 
-// Insert default admin user (password: admin123)
-$hashedPassword = password_hash('admin123', PASSWORD_DEFAULT);
-$mysqli->query("INSERT IGNORE INTO users (username, password, role) VALUES ('admin', '$hashedPassword', 'admin')");
+// Insert default weights (ignore duplicates)
+$mysqli->query("
+    INSERT IGNORE INTO scoring_weights 
+    (experience_weight, education_weight, english_weight, criminal_weight, age_weight) 
+    VALUES (0.30, 0.25, 0.20, 0.15, 0.10)
+");
 
-// Insert sample applicants
+// Sample data
 $sampleApplicants = [
-    ['APP20240001', 'John', 'Doe', '1990-05-15', '123 Main Street, New York, NY', 'Bachelor', 5, 'No', 'Good'],
-    ['APP20240002', 'Jane', 'Smith', '1988-08-22', '456 Oak Avenue, Los Angeles, CA', 'Master', 8, 'No', 'Excellent'],
-    ['APP20240003', 'Michael', 'Johnson', '1992-12-10', '789 Pine Road, Chicago, IL', 'High School', 3, 'Yes', 'Average'],
-    ['APP20240004', 'Sarah', 'Williams', '1985-03-30', '321 Elm Street, Houston, TX', 'PhD', 12, 'No', 'Excellent'],
-    ['APP20240005', 'Robert', 'Brown', '1995-07-18', '654 Maple Drive, Phoenix, AZ', 'Bachelor', 2, 'No', 'Good']
+    [1001, 'John', 'Doe', '1990-01-15', '123 Main St, New York', 'Bachelor', 5, 'No', 'Good'],
+    [1002, 'Jane', 'Smith', '1985-05-20', '456 Elm St, Los Angeles', 'Master', 10, 'No', 'Excellent'],
+    [1003, 'Bob', 'Johnson', '1992-08-10', '789 Oak St, Chicago', 'High School', 3, 'Yes', 'Average'],
+    [1004, 'Alice', 'Williams', '1988-12-05', '321 Pine St, Houston', 'PhD', 15, 'No', 'Excellent'],
+    [1005, 'Charlie', 'Brown', '1995-03-25', '654 Maple St, Phoenix', 'Bachelor', 2, 'No', 'Good'],
 ];
 
+$insertSql = "
+    INSERT IGNORE INTO applicants 
+    (applicant_id, first_name, last_name, date_of_birth, personal_address, 
+     education_level, experience_years, criminal_record, english_level) 
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+";
+
 foreach ($sampleApplicants as $applicant) {
-    $stmt = $mysqli->prepare("INSERT IGNORE INTO applicants (applicant_id, first_name, last_name, date_of_birth, personal_address, education_level, experience_years, criminal_record, english_level) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
-    $stmt->bind_param('ssssssiss', $applicant[0], $applicant[1], $applicant[2], $applicant[3], $applicant[4], $applicant[5], $applicant[6], $applicant[7], $applicant[8]);
-    $stmt->execute();
+    $stmt = $mysqli->prepare($insertSql);
+    if ($stmt === false) {
+        error_log('Prepare failed (insert applicant): ' . $mysqli->error);
+        continue;
+    }
+
+    // assign to local variables for bind_param
+    $applicant_id = (int)$applicant[0];
+    $first_name = $applicant[1];
+    $last_name = $applicant[2];
+    $date_of_birth = $applicant[3];
+    $personal_address = $applicant[4];
+    $education_level = $applicant[5];
+    $experience_years = (int)$applicant[6];
+    $criminal_record = $applicant[7];
+    $english_level = $applicant[8];
+
+    if (! $stmt->bind_param('isssssiss',
+        $applicant_id, $first_name, $last_name, $date_of_birth,
+        $personal_address, $education_level, $experience_years,
+        $criminal_record, $english_level
+    )) {
+        error_log('bind_param failed: ' . $stmt->error);
+        $stmt->close();
+        continue;
+    }
+
+    if (! $stmt->execute()) {
+        error_log('Execute failed (insert applicant): ' . $stmt->error);
+    }
+
     $stmt->close();
 }
 
-echo "Database setup completed successfully!<br>";
-echo "Admin credentials: username: 'admin', password: 'admin123'<br>";
-echo "<a href='login.php'>Go to Login</a>";
-
 $mysqli->close();
+
+echo "✅ Database setup completed successfully!<br>";
+echo "📊 Sample data inserted: " . count($sampleApplicants) . " applicants<br>";
+echo "⚖️ Default scoring weights configured<br>";
+echo "🚀 You can now <a href='login.php'>login to the system</a>";
 ?>
